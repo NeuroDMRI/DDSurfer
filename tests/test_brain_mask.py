@@ -12,7 +12,26 @@ import numpy as np
 from preprocessing.brain_mask import generate_mask, mean_b0, synthstrip_environment
 from preprocessing.inputs import resolve_inputs, validate_mask
 import run_ddsurfer_pipeline as pipeline
-from test_raw_pipeline import make_bundle
+
+
+def make_bundle(root):
+    root.mkdir(parents=True, exist_ok=True)
+    files = {
+        name: root / filename
+        for name, filename in (
+            ("dwi", "dwi.nii.gz"),
+            ("bval", "dwi.bval"),
+            ("bvec", "dwi.bvec"),
+            ("mask", "mask.nii.gz"),
+        )
+    }
+    affine = np.diag([-1.25, 1.25, 1.25, 1.0])
+    affine[:3, 3] = [20.0, -30.0, -10.0]
+    nib.save(nib.Nifti1Image(np.ones((5, 6, 7, 7), np.float32), affine), files["dwi"])
+    nib.save(nib.Nifti1Image(np.ones((5, 6, 7), np.uint8), affine), files["mask"])
+    np.savetxt(files["bval"], [[0.0, 1000.0, 1000.0, 1000.0, 1000.0, 1000.0, 1000.0]])
+    np.savetxt(files["bvec"], np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 1, 0], [1, 0, 1], [0, 1, 1]], float).T)
+    return files
 
 
 class BrainMaskTests(unittest.TestCase):
@@ -172,17 +191,22 @@ class BrainMaskTests(unittest.TestCase):
                         target.parent.mkdir(parents=True)
                         source = nib.load(files['dwi'])
                         nib.save(nib.Nifti1Image(np.ones(source.shape[:3], np.uint8), source.affine), target)
+                seen_masks = []
+                def fake_infer(args, working_files, inspection, precision, timings):
+                    seen_masks.append(working_files['mask'])
+                    return {}, []
                 with patch.object(pipeline, 'run_command', side_effect=run) as commands, \
+                        patch.object(pipeline, 'run_dti_and_inference', side_effect=fake_infer), \
                         patch.object(pipeline, 'finalize_outputs'), \
                         patch.object(pipeline, 'inspect_run', return_value={'signature': None}), \
-                        patch.object(pipeline, 'check_runtime'):
+                        patch.object(pipeline, 'check_runtime', return_value='fp32'):
                     pipeline.main(argv)
                 values = [call.args[0] for call in commands.call_args_list]
                 names = [Path(command[1]).name for command in values]
                 self.assertEqual(names.count('brain_mask.py'), 0 if provided else 1)
                 self.assertNotIn('postprocessing/pipeline.py', [command[1] for command in values])
-                preprocess = values[names.index('run.sh')]
-                mask = Path(preprocess[preprocess.index('--mask') + 1])
+                self.assertEqual(len(seen_masks), 1)
+                mask = seen_masks[0]
                 self.assertEqual(mask, files['mask'] if provided else root / 'outputs/x/dti/x-brainmask.nii.gz')
                 self.assertTrue(mask.is_file())
                 self.assertFalse((root / 'outputs/x/.cache').exists())

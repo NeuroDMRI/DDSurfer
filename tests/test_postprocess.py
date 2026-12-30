@@ -128,9 +128,9 @@ class PostprocessTests(unittest.TestCase):
     def test_native_reference_not_taken_from_mni_preprocessed_data(self):
         with tempfile.TemporaryDirectory() as tmp:
             args = pipeline.parse_args(['--subject', 'x', '--output-root', tmp])
-            directory = pipeline.cache_directory(args) / 'dti/x'
+            directory = pipeline.subject_directory(args) / 'dti'
             directory.mkdir(parents=True)
-            source = directory / 'x-b0.nhdr'
+            source = directory / 'x-b0.nii.gz'
             source.write_text('fixture')
             self.assertEqual(pipeline.native_reference(args), source)
             command = pipeline.build_freesurfer_command(args)
@@ -141,16 +141,27 @@ class PostprocessTests(unittest.TestCase):
                 self.assertEqual(file.parent, pipeline.subject_directory(args) / 'ddsurfer')
 
     def test_pipeline_stage_order_and_shell_aliases(self):
-        raw = {name: Path('raw') / name for name in ('dwi', 'bval', 'bvec', 'mask')}
         with tempfile.TemporaryDirectory() as temp:
-            with patch.object(pipeline, 'run_command') as run, patch.object(pipeline, 'resolve_inputs', return_value=raw), \
+            raw = {}
+            for name in ('dwi', 'bval', 'bvec', 'mask'):
+                p = Path(temp) / f'raw_{name}'
+                p.write_text('fixture')
+                raw[name] = p
+            order = []
+            def fake_infer(*a, **kw):
+                order.append('dti_and_inference')
+                return {}, []
+            def fake_cmd(cmd, **kw):
+                order.append(Path(cmd[1]).name)
+            with patch.object(pipeline, 'run_command', side_effect=fake_cmd), \
+                    patch.object(pipeline, 'run_dti_and_inference', side_effect=fake_infer), \
+                    patch.object(pipeline, 'resolve_inputs', return_value=raw), \
                     patch.object(pipeline, 'finalize_outputs'), \
                     patch.object(pipeline, 'inspect_run', return_value={'signature': None}), \
-                    patch.object(pipeline, 'check_runtime'):
+                    patch.object(pipeline, 'check_runtime', return_value='fp32'):
                 pipeline.main(['--subject', 'x', '--post-process', '--freesurfer-home', './freesurfer',
                                '--brain-source', './native-b0.nii.gz', '--output-root', temp])
-        names = [Path(call[0][0][1]).name for call in run.call_args_list]
-        self.assertEqual(names, ['run.sh', 'export.py', 'DDSurfer_predict.py', 'native.py', 'pipeline.py'])
+        self.assertEqual(order, ['dti_and_inference', 'pipeline.py'])
 
     def test_freesurfer_requires_pial_before_starting(self):
         with patch.object(pipeline, 'run_command') as run:

@@ -1,26 +1,36 @@
-"""Run diffusion preprocessing, MNI surface prediction and native-space processing."""
-
+"""Run DDSurfer++ diffusion preprocessing, native-RAS cortical surface prediction, and optional postprocessing."""
 from __future__ import annotations
 
 import argparse
+from collections import deque
+from contextlib import contextmanager
 import json
 import logging
 import os
+from pathlib import Path
 import shlex
+import shutil
 import signal
 import subprocess
-import shutil
 import sys
-from collections import deque
-from contextlib import contextmanager
 from threading import current_thread, main_thread
 from time import perf_counter
-from pathlib import Path
 from typing import Iterable, List, Sequence
 
-from preprocessing.inputs import INPUT_NAMES, resolve_inputs
+# Prevent OpenBLAS / MKL / OpenMP from spawning 64-128 threads on busy servers during DTI fitting.
+for _var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ.setdefault(_var, "4")
+
+import numpy as np
+import torch
+
+from inference.predict import configure_device_runtime, load_predictor
+from preprocessing import correction_check as CC
+from preprocessing import diffusion_input as DI
+from preprocessing import raw_input as RI
+from preprocessing.inputs import INPUT_NAMES, fingerprint, resolve_inputs
 from utils.files import atomic_json, sha256_file
-from utils.preflight import inspect_run, check_runtime
+from utils.preflight import check_runtime, inspect_run
 from utils.results import result_receipt, reusable_result
 from utils.stages import subject_lock
 
@@ -30,7 +40,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent
 @contextmanager
 def interruptible_run():
     def stop(signum, frame):
-        raise KeyboardInterrupt('Pipeline terminated')
+        raise KeyboardInterrupt("Pipeline terminated")
 
     previous = signal.signal(signal.SIGTERM, stop) if current_thread() is main_thread() else None
     try:
@@ -45,20 +55,19 @@ def wait_command(command, **kwargs):
     try:
         status = process.wait()
     except BaseException:
-        # Stop the whole stage before releasing the subject lock, including shell children.
         with interruptible_cleanup():
             try:
                 os.killpg(process.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
+            except (ProcessLookupError, AttributeError):
+                process.terminate()
             try:
                 process.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 pass
             try:
                 os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            except (ProcessLookupError, AttributeError):
+                process.kill()
             process.wait()
         raise
     return status
@@ -77,16 +86,21 @@ def interruptible_cleanup():
             signal.signal(signum, handler)
 
 
-def run_command(command: Sequence[str], *, cwd: Path | None = None, env: dict | None = None,
-                log_path: Path | None = None) -> None:
-    """Keep the run log concise and write full command output to the cache."""
+def run_command(
+    command: Sequence[str],
+    *,
+    cwd: Path | None = None,
+    env: dict | None = None,
+    log_path: Path | None = None,
+) -> None:
+    """Run an external stage with concise terminal logs and full file logging."""
     script = Path(command[1] if len(command) > 1 else command[0])
     try:
         name = str(script.relative_to(PROJECT_ROOT))
     except ValueError:
         name = script.name
-    logging.info('Running %s', name)
-    logging.debug('Executing: %s', ' '.join(shlex.quote(str(part)) for part in command))
+    logging.info("Running %s", name)
+    logging.debug("Executing: %s", " ".join(shlex.quote(str(part)) for part in command))
     started = perf_counter()
     if log_path is None:
         status = wait_command(command, cwd=cwd, env=env)
@@ -95,391 +109,461 @@ def run_command(command: Sequence[str], *, cwd: Path | None = None, env: dict | 
     else:
         log_path = Path(log_path)
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        with log_path.open('w') as stream:
-            stream.write('$ ' + ' '.join(shlex.quote(str(part)) for part in command) + '\n')
+        with log_path.open("w") as stream:
+            stream.write("$ " + " ".join(shlex.quote(str(part)) for part in command) + "\n")
             stream.flush()
-            status = wait_command(command, cwd=cwd, env=env, stdout=stream,
-                                  stderr=subprocess.STDOUT)
+            status = wait_command(command, cwd=cwd, env=env, stdout=stream, stderr=subprocess.STDOUT)
         if status:
-            with log_path.open(errors='replace') as stream:
-                tail = ''.join(deque(stream, maxlen=15)).rstrip()
-            logging.error('%s failed; detailed log: %s\n%s', name, log_path, tail)
+            with log_path.open(errors="replace") as stream:
+                tail = "".join(deque(stream, maxlen=15)).rstrip()
+            logging.error("%s failed; detailed log: %s\n%s", name, log_path, tail)
             raise subprocess.CalledProcessError(status, command)
-    logging.info('Completed %s (%.1fs)', name, perf_counter() - started)
+    logging.info("Completed %s (%.1fs)", name, perf_counter() - started)
 
 
 def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Run the DDSurfer pipeline for a single subject.")
+    parser = argparse.ArgumentParser(description="Run the DDSurfer++ lifespan cortical reconstruction pipeline.")
     parser.add_argument("--subject", required=True, help="Subject identifier, matching directory names in the input tree.")
     parser.add_argument(
-        "--data-type",
-        default="hcp",
-        help="Dataset type (passed through to the prediction scripts).",
-    )
-    parser.add_argument(
         "--device",
-        default="cuda:0",
-        help="Torch device to use for prediction (e.g. cuda:0 or cpu).",
+        default="cuda:0" if torch.cuda.is_available() else "cpu",
+        help="Torch device for inference (e.g. cuda:0 or cpu).",
     )
     parser.add_argument(
         "--raw-input-root",
         type=Path,
         default=PROJECT_ROOT / "inputs",
-        help="Raw DWI input directory.",
+        help="Default input root containing <subject>/ diffusion files.",
     )
     for name in INPUT_NAMES:
-        parser.add_argument(f'--{name}', type=Path,
-                            help=f'Raw {name} file; supply all four together, or omit --mask with --auto-mask.')
-    parser.add_argument('--auto-mask', action='store_true',
-                        help='Generate a missing mask from mean b0 using FreeSurfer SynthStrip (default: off).')
-    parser.add_argument('--mask-threads', type=int, default=4,
-                        help='CPU thread budget for optional mask generation (default: 4).')
+        parser.add_argument(
+            f"--{name}",
+            type=Path,
+            help=f"Input {name} file; supply all four together, or omit --mask with --auto-mask or --raw.",
+        )
+    parser.add_argument(
+        "--auto-mask",
+        action="store_true",
+        help="Generate a missing brain mask from mean b0 using FreeSurfer SynthStrip (default: off).",
+    )
+    parser.add_argument("--mask-threads", type=int, default=4, help="CPU threads for optional SynthStrip masking.")
     parser.add_argument(
         "--output-root",
         type=Path,
         default=PROJECT_ROOT / "outputs",
-        help="Final native surfaces and optional postprocess outputs under <subject>/.",
+        help="Final native surfaces, DTI maps, and optional postprocessing outputs under <subject>/.",
     )
     parser.add_argument(
         "--predict-mode",
         choices=("wm", "all"),
         default="all",
-        help="Predict white surfaces only (wm), or white and pial surfaces (all).",
+        help="Export white surfaces only (wm), or both white and pial surfaces (all).",
     )
-    parser.add_argument('--precision', choices=('auto', 'bf16', 'fp32'), default='fp32',
-                        help='Default: fp32 on CPU/CUDA; select bf16 on supported CUDA devices '
-                             'to reduce memory use, or auto to follow the model manifest.')
-    parser.add_argument('--cpu-threads', type=int, default=4,
-                        help='CPU thread budget for inference (default: 4).')
-    parser.add_argument('--max-gpu-gib', type=float, default=24,
-                        help='GPU allocation budget for inference in GiB (default: 24).')
-    parser.add_argument('--checkpoint-root', type=Path, default=PROJECT_ROOT / 'weights')
-    parser.add_argument('--template-dir', type=Path, default=PROJECT_ROOT / 'template')
-    parser.add_argument('--save-debug', action='store_true', help='Save crop-coordinate predictions in cache; use --keep-cache to retain.')
-    parser.add_argument('--no-surface-refinement', dest='surface_refinement', action='store_false', default=True,
-                        help='Disable default native-space surface refinement.')
-    parser.add_argument('--post-process', '--freesurfer', dest='freesurfer', action='store_true',
-                        help='Enable surface postprocessing using a local build or FreeSurfer (disabled by default).')
-    parser.add_argument('--keep-cache', action='store_true',
-                        help='Keep DTI, preprocessed volumes and MNI meshes; otherwise remove after success.')
-    parser.add_argument('--resume', action='store_true',
-                        help='Reuse completed results only when inputs, models, settings and output checksums match.')
-    parser.add_argument('--freesurfer-home', type=Path, default=os.environ.get('FREESURFER_HOME'))
-    parser.add_argument('--postprocess-runtime', type=Path,
-                        help='Use a locally compiled surface runtime.')
-    parser.add_argument('--postprocess-backend', choices=('auto', 'native', 'freesurfer'), default='auto',
-                        help='Auto uses a configured FreeSurfer installation, otherwise the local source build.')
-    parser.add_argument('--postprocess-sphere-seed', type=int, help='Optional positive seed for sphere reproducibility.')
-    parser.add_argument('--postprocess-hemi', choices=('left', 'right', 'both'), default='both')
-    parser.add_argument('--postprocess-atlases', default='aparc,aparc.a2009s')
-    parser.add_argument('--brain-source', type=Path, help='Native-space MRI; defaults to the native b0 from DTI estimation.')
-    parser.add_argument('--postprocess-threads', type=int, default=4)
-    parser.add_argument('--preprocess-jobs', type=int, default=1,
-                        help='Concurrent independent DTI stages; registration settings stay unchanged.')
-    parser.add_argument('--postprocess-serial', action='store_true', help='Process hemispheres sequentially.')
     parser.add_argument(
-        "--skip-preprocessing",
+        "--precision",
+        choices=("auto", "bf16", "fp32"),
+        default="auto",
+        help="Default: auto (bf16 on BF16-capable CUDA GPUs, fp32 on CPU); explicitly select fp32 or bf16 to override.",
+    )
+    parser.add_argument("--cpu-threads", type=int, default=4, help="CPU thread budget for inference (default: 4).")
+    parser.add_argument("--max-gpu-gib", type=float, default=24.0, help="GPU allocation budget in GiB (default: 24).")
+    parser.add_argument(
+        "--checkpoint",
+        type=Path,
+        help="Path to the DDSurfer++ checkpoint (default: $DDSURFER_CHECKPOINT or auto-downloaded weights/ddsurfer_plus.pt).",
+    )
+    parser.add_argument(
+        "--no-download",
         action="store_true",
-        help="Reuse preprocessing in this subject's retained cache (--keep-cache).",
+        help="Disable automatic download of weights/ddsurfer_plus.pt from GitHub Releases if missing.",
+    )
+    parser.add_argument("--checkpoint-root", type=Path, default=PROJECT_ROOT / "weights")
+    parser.add_argument("--template-dir", type=Path, default=PROJECT_ROOT / "template")
+    parser.add_argument("--flirt", help="Path to FSL FLIRT binary (default: $FSLDIR/bin/flirt or PATH).")
+    parser.add_argument("--pose", type=Path, help="Optional 4x4 scanner->template pose text file (skips FLIRT).")
+    parser.add_argument(
+        "--dilate-mask",
+        action="store_true",
+        help="Grow the brain mask by one voxel for DTI fitting (recommended for tight BET-style masks).",
     )
     parser.add_argument(
-        "--log-level",
-        default="INFO",
-        choices=("DEBUG", "INFO", "WARNING", "ERROR"),
-        help="Logging verbosity.",
+        "--corrected",
+        action="store_true",
+        help="State that the input DWI is already distortion/motion corrected (suppresses unclear-correction prompt).",
     )
+    parser.add_argument(
+        "--skip-correction-check",
+        action="store_true",
+        help="Skip the non-blocking b0 movement / header check on pre-corrected inputs.",
+    )
+    parser.add_argument("--save-debug", action="store_true", help="Save auxiliary observability/thickness arrays in cache.")
+
+    raw_group = parser.add_argument_group(
+        "optional raw DWI correction",
+        "Run FSL topup + eddy (or fast b0 motion) + SynthStrip before DDSurfer++; see docs/raw_input.md.",
+    )
+    raw_group.add_argument("--raw", action="store_true", help="Inputs are raw scanner DWI (requires --opposite-b0; omit --mask).")
+    raw_group.add_argument("--opposite-b0", type=Path, help="Opposite phase-encoding b0 NIfTI (required with --raw).")
+    raw_group.add_argument(
+        "--motion",
+        choices=("eddy", "b0"),
+        help="Motion correction for --raw: eddy (default) or fast b0 (" + RI.B0_WARNING.replace("%", "%%") + ")",
+    )
+    raw_group.add_argument("--pe-dir", choices=tuple(RI.DIRECTIONS), help="Raw DWI phase-encoding voxel axis (default: BIDS .json).")
+    raw_group.add_argument("--opposite-pe-dir", choices=tuple(RI.DIRECTIONS), help="Opposite b0 phase-encoding voxel axis.")
+    raw_group.add_argument("--readout", type=float, help="Total readout time in seconds (default: BIDS .json).")
+    raw_group.add_argument("--opposite-readout", type=float, help="Opposite b0 total readout time in seconds.")
+    raw_group.add_argument("--eddy", help="Path or executable name of FSL eddy (default: $FSLDIR/bin or PATH).")
+
+    parser.add_argument(
+        "--post-process",
+        "--freesurfer",
+        dest="freesurfer",
+        action="store_true",
+        help="Enable surface postprocessing using the local C++ build or FreeSurfer (default: off).",
+    )
+    parser.add_argument("--keep-cache", action="store_true", help="Retain intermediate cache directory after success.")
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Reuse completed results only when inputs, model, settings, and output checksums match.",
+    )
+    parser.add_argument("--freesurfer-home", type=Path, default=os.environ.get("FREESURFER_HOME"))
+    parser.add_argument("--postprocess-runtime", type=Path, help="Use a locally compiled surface runtime.")
+    parser.add_argument(
+        "--postprocess-backend",
+        choices=("auto", "native", "freesurfer"),
+        default="auto",
+        help="Auto uses a configured FreeSurfer installation, otherwise the local source build.",
+    )
+    parser.add_argument("--postprocess-sphere-seed", type=int, help="Optional positive seed for sphere reproducibility.")
+    parser.add_argument("--postprocess-hemi", choices=("left", "right", "both"), default="both")
+    parser.add_argument("--postprocess-atlases", default="aparc,aparc.a2009s")
+    parser.add_argument("--brain-source", type=Path, help="Native-space MRI for postprocessing (default: native mean b0).")
+    parser.add_argument("--postprocess-threads", type=int, default=4)
+    parser.add_argument("--postprocess-serial", action="store_true", help="Process hemispheres sequentially.")
+    parser.add_argument("--log-level", default="INFO", choices=("DEBUG", "INFO", "WARNING", "ERROR"))
     return parser.parse_args(list(argv) if argv is not None else None)
 
 
-def subject_directory(args):
+def subject_directory(args) -> Path:
     return args.output_root.resolve() / args.subject
 
 
-def cache_directory(args):
-    return subject_directory(args) / '.cache'
+def cache_directory(args) -> Path:
+    return subject_directory(args) / ".cache"
 
 
-def build_mask_command(args, files):
-    command = [sys.executable, str(PROJECT_ROOT / 'preprocessing/brain_mask.py'),
-               '--output', str(subject_directory(args) / 'dti' / f'{args.subject}-brainmask.nii.gz'),
-               '--work-dir', str(cache_directory(args) / 'mask'),
-               '--record', str(subject_directory(args) / 'logs/mask.json'),
-               '--threads', str(args.mask_threads)]
-    for name in ('dwi', 'bval', 'bvec'):
-        command += [f'--{name}', str(files[name])]
-    if args.freesurfer_home is not None:
-        command += ['--freesurfer-home', str(args.freesurfer_home)]
-    return command
-
-
-def build_preprocessing_command(args: argparse.Namespace) -> List[str]:
-    files = resolve_inputs(args.subject, args.raw_input_root,
-                           **{name: getattr(args, name) for name in INPUT_NAMES})
-    command = [
-        "bash",
-        str(PROJECT_ROOT / "preprocessing/run.sh"),
-        "--subject",
-        args.subject,
-        "--raw-input-root",
-        str(args.raw_input_root),
-        "--input-root",
-        str(cache_directory(args) / 'dti'),
-        "--output-root",
-        str(cache_directory(args) / 'volumes'),
-        '--minimal',
-        '--jobs', str(args.preprocess_jobs),
-        '--log-dir', str(cache_directory(args) / 'logs/preprocessing'),
-    ]
-    for name in INPUT_NAMES:
-        command += [f'--{name}', str(files[name])]
-    return command
-
-
-def build_prediction_command(
-    script_path: Path,
-    args: argparse.Namespace,
-    hemisphere: str,
-) -> List[str]:
+def build_mask_command(args, files) -> List[str]:
     command = [
         sys.executable,
-        str(script_path),
-        "--data_type",
-        args.data_type,
-        "--surf_hemi",
-        hemisphere,
-        "--device",
-        args.device,
-        "--input_root",
-        str(cache_directory(args) / 'volumes'),
-        "--output_dir",
-        str(cache_directory(args) / 'predictions'),
-        "--predict_mode",
-        args.predict_mode,
-        "--subjects",
-        args.subject,
+        str(PROJECT_ROOT / "preprocessing/brain_mask.py"),
+        "--output",
+        str(subject_directory(args) / "dti" / f"{args.subject}-brainmask.nii.gz"),
+        "--work-dir",
+        str(cache_directory(args) / "mask"),
+        "--record",
+        str(subject_directory(args) / "logs/mask.json"),
+        "--threads",
+        str(args.mask_threads),
     ]
-    command += ['--checkpoint_root', str(args.checkpoint_root),
-                '--template_dir', str(args.template_dir), '--precision', args.precision,
-                '--cpu-threads', str(args.cpu_threads), '--max-gpu-gib', str(args.max_gpu_gib)]
-    if args.save_debug:
-        command += ['--save-debug']
+    for name in ("dwi", "bval", "bvec"):
+        command += [f"--{name}", str(files[name])]
+    if args.freesurfer_home is not None:
+        command += ["--freesurfer-home", str(args.freesurfer_home)]
     return command
-
-
-def resolve_native_mask(args: argparse.Namespace) -> Path | None:
-    if getattr(args, 'mask', None) is not None and Path(args.mask).is_file():
-        return Path(args.mask)
-    candidates = [
-        subject_directory(args) / 'dti' / f'{args.subject}-brainmask.nii.gz',
-        cache_directory(args) / 'dti' / args.subject / f'{args.subject}-mask-input.nii.gz',
-        cache_directory(args) / 'dti' / args.subject / f'{args.subject}-mask-input.nii',
-        cache_directory(args) / 'dti' / args.subject / f'{args.subject}-mask.nhdr',
-    ]
-    for path in candidates:
-        if path.is_file():
-            return path
-    record = cache_directory(args) / 'dti' / args.subject / 'raw_inputs.json'
-    if record.is_file():
-        try:
-            mask_info = json.loads(record.read_text()).get('inputs', {}).get('mask', {})
-            mask_path = mask_info.get('path')
-            if mask_path and Path(mask_path).is_file():
-                return Path(mask_path)
-        except (OSError, ValueError):
-            pass
-    return None
-
-
-def build_native_conversion_command(args: argparse.Namespace) -> List[str]:
-    command = [
-        sys.executable, str(PROJECT_ROOT / 'inference/native.py'),
-        '--subject', args.subject, '--data-root', str(cache_directory(args) / 'volumes'),
-        '--pred-root', str(cache_directory(args) / 'predictions'), '--predict-mode', args.predict_mode,
-        '--output-dir', str(subject_directory(args) / 'ddsurfer'),
-        '--metadata-dir', str(cache_directory(args) / 'logs/native'),
-    ]
-    if getattr(args, 'surface_refinement', True):
-        mask_path = resolve_native_mask(args)
-        if mask_path is not None:
-            threads = max(int(args.cpu_threads), min(16, os.cpu_count() or 4))
-            command += [
-                '--refine',
-                '--dti-dir', str(subject_directory(args) / 'dti'),
-                '--mask', str(mask_path),
-                '--threads', str(threads),
-            ]
-    return command
-
-
-def build_native_dti_export_command(args: argparse.Namespace) -> List[str]:
-    return [
-        sys.executable, str(PROJECT_ROOT / 'preprocessing/export.py'),
-        '--subject', args.subject,
-        '--input-dir', str(cache_directory(args) / 'dti' / args.subject),
-        '--output-dir', str(subject_directory(args) / 'dti'),
-    ]
 
 
 def native_reference(args: argparse.Namespace) -> Path:
     if args.brain_source is not None:
         return args.brain_source
-    directory = cache_directory(args) / 'dti' / args.subject
-    for suffix in ('.nhdr', '.nii.gz', '.nrrd', '.nii'):
-        path = directory / f'{args.subject}-b0{suffix}'
-        if path.is_file():
-            return path
-    raise FileNotFoundError('No native b0 reference found; pass --brain-source with a native-space MRI')
+    path = subject_directory(args) / "dti" / f"{args.subject}-b0.nii.gz"
+    if path.is_file():
+        return path
+    raise FileNotFoundError("No native b0 reference found; pass --brain-source with a native-space MRI")
 
 
 def build_freesurfer_command(args: argparse.Namespace) -> List[str]:
-    command = [sys.executable, str(PROJECT_ROOT / 'postprocessing/pipeline.py'),
-               '--subject', args.subject,
-               '--brain-source', str(native_reference(args)),
-               '--output-root', str(args.output_root),
-               '--hemi', args.postprocess_hemi, '--atlases', args.postprocess_atlases,
-               '--threads', str(args.postprocess_threads), '--backend', args.postprocess_backend]
-    for hemi in ('lh', 'rh'):
-        for kind in ('white', 'pial'):
-            command += [f'--{hemi}-{kind}', str(subject_directory(args) / 'ddsurfer' / f'{hemi}.{kind}.obj')]
+    command = [
+        sys.executable,
+        str(PROJECT_ROOT / "postprocessing/pipeline.py"),
+        "--subject",
+        args.subject,
+        "--brain-source",
+        str(native_reference(args)),
+        "--output-root",
+        str(args.output_root),
+        "--hemi",
+        args.postprocess_hemi,
+        "--atlases",
+        args.postprocess_atlases,
+        "--threads",
+        str(args.postprocess_threads),
+        "--backend",
+        args.postprocess_backend,
+    ]
+    for hemi in ("lh", "rh"):
+        for kind in ("white", "pial"):
+            command += [f"--{hemi}-{kind}", str(subject_directory(args) / "ddsurfer" / f"{hemi}.{kind}.obj")]
     if args.freesurfer_home is not None:
-        command += ['--freesurfer-home', str(args.freesurfer_home)]
+        command += ["--freesurfer-home", str(args.freesurfer_home)]
     if args.postprocess_runtime is not None:
-        command += ['--runtime', str(args.postprocess_runtime)]
+        command += ["--runtime", str(args.postprocess_runtime)]
     if args.postprocess_sphere_seed is not None:
-        command += ['--sphere-seed', str(args.postprocess_sphere_seed)]
+        command += ["--sphere-seed", str(args.postprocess_sphere_seed)]
     if args.postprocess_serial:
-        command += ['--serial']
+        command += ["--serial"]
     return command
 
 
-def finalize_outputs(args, signature=None):
-    directory = subject_directory(args)
-    logs = directory / 'logs'
-    logs.mkdir(parents=True, exist_ok=True)
-    record = cache_directory(args) / 'dti' / args.subject / 'raw_inputs.json'
-    if record.is_file():
-        shutil.copyfile(record, logs / 'raw_inputs.json')
-    surfaces = {}
-    kinds = ('wm', 'pial') if args.predict_mode == 'all' else ('wm',)
-    for hemi, side in (('left', 'lh'), ('right', 'rh')):
-        for kind in kinds:
-            name = f'{side}.{"white" if kind == "wm" else "pial"}'
-            output = directory / 'ddsurfer' / f'{name}.obj'
-            if not output.is_file() or not output.stat().st_size:
-                raise RuntimeError(f'Native output missing: {output}')
-            source = cache_directory(args) / 'predictions/mni' / args.subject / f'{args.subject}_predicted_{kind}_surface_{hemi}.json'
-            prediction = json.loads(source.read_text())
-            native = json.loads((cache_directory(args) / 'logs/native' / f'{name}.json').read_text())
-            if sha256_file(output) != native['output_sha256']:
-                raise ValueError(f'Native surface does not match its export record: {output}')
-            surfaces[name] = dict(file=f'ddsurfer/{name}.obj', sha256=native['output_sha256'],
-                                  checkpoint=prediction['checkpoint_file'],
-                                  checkpoint_sha256=prediction['checkpoint_sha256'],
-                                  precision=prediction['precision'])
-    summary = dict(subject=args.subject, coordinate_space='native_scanner_RAS_mm',
-                   postprocess=args.freesurfer, completed=True, surfaces=surfaces)
-    if signature is not None:
-        summary['result'] = dict(signature=signature, **result_receipt(args))
-    atomic_json(logs / 'pipeline.json', summary)
-
-
-def clean_cache(args):
+def clean_cache(args) -> None:
     cache = cache_directory(args)
     if cache.is_symlink():
-        raise ValueError('Refusing to remove a symlinked cache directory')
+        raise ValueError("Refusing to remove a symlinked cache directory")
     if cache.exists():
         shutil.rmtree(cache)
-        logging.info('Removed intermediate cache: %s', cache)
+        logging.info("Removed intermediate cache: %s", cache)
+
+
+def _validate_cli_combinations(args: argparse.Namespace) -> None:
+    if Path(args.subject).name != args.subject or args.subject in ("", ".", "..", "fsaverage"):
+        raise ValueError("Invalid subject identifier")
+    for name in ("mask_threads", "cpu_threads", "postprocess_threads"):
+        if getattr(args, name) < 1:
+            raise ValueError(f"--{name.replace('_', '-')} must be positive")
+    if not (0 < args.max_gpu_gib < float("inf")):
+        raise ValueError("--max-gpu-gib must be finite and positive")
+
+    raw_opts = (args.opposite_b0, args.motion, args.pe_dir, args.opposite_pe_dir, args.readout, args.opposite_readout, args.eddy)
+    if args.raw:
+        if args.opposite_b0 is None:
+            raise ValueError("--raw requires --opposite-b0")
+        if args.mask is not None or args.auto_mask:
+            raise ValueError("Do not combine --raw with --mask or --auto-mask; --raw generates the brain mask automatically")
+        if args.corrected:
+            raise ValueError("Do not combine --raw with --corrected")
+    elif any(v is not None for v in raw_opts):
+        raise ValueError("Raw correction options (--opposite-b0, --motion, --pe-dir, --readout, --eddy) require --raw")
+
+    if subject_directory(args).is_symlink() or cache_directory(args).is_symlink():
+        raise ValueError("Refusing to write through a symlinked subject or cache directory")
+    for path in (subject_directory(args) / ".pipeline.lock", subject_directory(args) / "logs"):
+        if path.is_symlink():
+            raise ValueError("Refusing to use a symlinked lock or log directory")
+
+    if args.freesurfer:
+        if args.predict_mode != "all":
+            raise ValueError("Postprocessing requires both white and pial surfaces (--predict-mode all)")
+        if args.postprocess_sphere_seed is not None and not 0 < args.postprocess_sphere_seed < 2**31:
+            raise ValueError("--postprocess-sphere-seed must be a positive 32-bit integer")
+        if args.postprocess_runtime is not None and not (args.postprocess_runtime / "runtime.json").is_file():
+            raise ValueError("--postprocess-runtime requires a local build with a runtime.json manifest")
 
 
 def main(argv: Iterable[str] | None = None) -> None:
     args = parse_args(argv)
-    if Path(args.subject).name != args.subject or args.subject in ('', '.', '..', 'fsaverage'):
-        raise ValueError('Invalid subject identifier')
-    for name in ('preprocess_jobs', 'mask_threads', 'cpu_threads', 'postprocess_threads'):
-        if getattr(args, name) < 1:
-            raise ValueError(f'--{name.replace("_", "-")} must be positive')
-    if not (0 < args.max_gpu_gib < float('inf')):
-        raise ValueError('--max-gpu-gib must be finite and positive')
-    if args.resume and args.skip_preprocessing:
-        raise ValueError('--resume verifies final results from raw inputs; do not combine it with --skip-preprocessing')
-    if subject_directory(args).is_symlink():
-        raise ValueError('Refusing to write through a symlinked subject directory')
-    if cache_directory(args).is_symlink():
-        raise ValueError('Refusing to write through a symlinked cache directory')
-    for path in (subject_directory(args) / '.pipeline.lock', subject_directory(args) / 'logs'):
-        if path.is_symlink():
-            raise ValueError('Refusing to use a symlinked lock or log directory')
+    _validate_cli_combinations(args)
 
-    if args.freesurfer:
-        if args.predict_mode != 'all':
-            raise ValueError('FreeSurfer postprocessing requires white and pial surfaces (--predict-mode all)')
-        if args.postprocess_sphere_seed is not None and not 0 < args.postprocess_sphere_seed < 2 ** 31:
-            raise ValueError('--postprocess-sphere-seed must be a positive 32-bit integer')
-        if args.postprocess_runtime is not None and not (args.postprocess_runtime / 'runtime.json').is_file():
-            raise ValueError('--postprocess-runtime requires a local build with a runtime.json manifest')
+    files = resolve_inputs(
+        args.subject,
+        args.raw_input_root,
+        allow_missing_mask=bool(args.auto_mask or args.raw),
+        **{name: getattr(args, name) for name in INPUT_NAMES},
+    )
+    if args.raw and "mask" in files:
+        files.pop("mask")
+    for path in files.values():
+        try:
+            path.relative_to(cache_directory(args))
+        except ValueError:
+            continue
+        raise ValueError("Source inputs must not be stored inside the disposable cache")
 
-    files = None
-    if not args.skip_preprocessing:
-        files = resolve_inputs(args.subject, args.raw_input_root, allow_missing_mask=args.auto_mask,
-                               **{name: getattr(args, name) for name in INPUT_NAMES})
-        for path in files.values():
-            try:
-                path.relative_to(cache_directory(args))
-            except ValueError:
-                continue
-            raise ValueError('Source inputs must not be stored inside the disposable cache')
-    with subject_lock(subject_directory(args) / '.pipeline.lock'), interruptible_run():
+    with subject_lock(subject_directory(args) / ".pipeline.lock"), interruptible_run():
         run_subject(args, files)
 
 
-def run_subject(args, files):
-    logs = subject_directory(args) / 'logs'
+def run_dti_and_inference(
+    args: argparse.Namespace,
+    working_files: dict[str, Path],
+    inspection: dict,
+    precision: str,
+    timings: dict[str, float],
+) -> tuple[dict, List[str]]:
+    """Load scan, run optional correction check, fit native DTI + FLIRT pose, and export bilateral surfaces."""
+    sub_dir = subject_directory(args)
+    logs = sub_dir / "logs"
+
+    t0 = perf_counter()
+    scan = DI.load_scan(working_files["dwi"], working_files["bval"], working_files["bvec"], working_files["mask"])
+    timings["load_scan_s"] = round(perf_counter() - t0, 2)
+
+    correction_notes: List[str] = []
+    if not args.raw and not args.skip_correction_check:
+        t0 = perf_counter()
+        ask_fn = input if sys.stdin.isatty() and sys.stdout.isatty() else None
+        correction_notes = CC.judge_correction(scan, working_files["dwi"], args.corrected, ask_fn)
+        timings["correction_check_s"] = round(perf_counter() - t0, 2)
+    for note in CC.lines_for_tables(correction_notes):
+        logging.warning("%s", note)
+
+    t0 = perf_counter()
+    logging.info("Fitting WLLS DTI and preparing bilateral 6-channel crops.")
+    crops, crop_affines, pose_mat, maps = DI.prepare_with_maps(
+        scan,
+        args.template_dir,
+        flirt=inspection["flirt"],
+        pose=inspection["pose"],
+        dilate=args.dilate_mask,
+    )
+    DI.export_native_dti(args.subject, scan, maps, sub_dir / "dti", logs / "dti.json")
+    np.savetxt(logs / "pose_scanner_to_template.txt", pose_mat, fmt="%.8f")
+    timings["dti_and_pose_s"] = round(perf_counter() - t0, 2)
+
+    t0 = perf_counter()
+    device = torch.device(args.device)
+    configure_device_runtime(device, cpu_threads=args.cpu_threads, max_gpu_gib=args.max_gpu_gib)
+    logging.info("Loading DDSurfer++ checkpoint: %s", inspection["checkpoint"])
+    predictor = load_predictor(
+        inspection["checkpoint"],
+        args.template_dir,
+        device=device,
+        manifest=inspection["config"],
+    )
+    surfaces = predictor.predict_and_export(
+        crops,
+        crop_affines,
+        scan.protocol,
+        sub_dir / "ddsurfer",
+        hemis=("lh", "rh"),
+        predict_mode=args.predict_mode,
+        precision=precision,
+        checkpoint_path=inspection["checkpoint"],
+        checkpoint_sha256=inspection["checkpoint_sha256"],
+        save_debug_dir=(cache_directory(args) / "debug") if args.save_debug else None,
+    )
+    del predictor
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    timings["inference_s"] = round(perf_counter() - t0, 2)
+    atomic_json(
+        logs / "prediction.json",
+        {
+            "subject": args.subject,
+            "coordinate_space": "native_scanner_RAS_mm",
+            "device": args.device,
+            "precision": precision,
+            "checkpoint": str(inspection["checkpoint"]),
+            "checkpoint_sha256": inspection["checkpoint_sha256"],
+            "surfaces": surfaces,
+        },
+    )
+    return surfaces, correction_notes
+
+
+def finalize_outputs(args, surfaces, correction_notes, timings, signature=None) -> None:
+    logs = subject_directory(args) / "logs"
+    summary = {
+        "subject": args.subject,
+        "version": "ddsurfer++-preview",
+        "coordinate_space": "native_scanner_RAS_mm",
+        "postprocess": bool(args.freesurfer),
+        "completed": True,
+        "surfaces": surfaces,
+        "correction_notes": correction_notes,
+        "timings_s": timings,
+    }
+    if signature is not None:
+        summary["result"] = dict(signature=signature, **result_receipt(args))
+    atomic_json(logs / "pipeline.json", summary)
+
+
+def run_subject(args: argparse.Namespace, files: dict[str, Path]) -> None:
+    sub_dir = subject_directory(args)
+    logs = sub_dir / "logs"
     logs.mkdir(parents=True, exist_ok=True)
-    file_log = logging.FileHandler(logs / 'pipeline.log')
-    file_log.setFormatter(logging.Formatter('[%(asctime)s] %(levelname)s %(message)s', '%Y-%m-%d %H:%M:%S'))
+    file_log = logging.FileHandler(logs / "pipeline.log")
+    file_log.setFormatter(logging.Formatter("[%(asctime)s] %(levelname)s %(message)s", "%Y-%m-%d %H:%M:%S"))
     logging.basicConfig(level=getattr(logging, args.log_level), format="[%(levelname)s] %(message)s")
     logging.getLogger().addHandler(file_log)
     try:
-        source_files = dict(files) if files is not None else None
-        logging.info('Checking inputs, models and run settings.')
+        source_files = dict(files)
+        logging.info("Checking inputs, templates, checkpoint, and run settings.")
         inspection = inspect_run(args, source_files)
-        if args.resume and reusable_result(args, inspection['signature']):
-            logging.info('Reusing verified completed outputs: %s', subject_directory(args))
+        if args.resume and reusable_result(args, inspection["signature"]):
+            logging.info("Reusing verified completed outputs: %s", sub_dir)
             return
         if args.resume:
-            logging.info('No matching completed result; running the pipeline.')
-        check_runtime(args, source_files, inspection)
-        logging.info('Preflight passed; starting subject %s.', args.subject)
-        atomic_json(logs / 'pipeline.json', dict(subject=args.subject, completed=False))
-        if files is not None:
-            if 'mask' not in files:
-                logging.info('Generating a missing brain mask with FreeSurfer SynthStrip.')
-                run_command(build_mask_command(args, files),
-                            log_path=cache_directory(args) / 'logs/mask.log')
-                files['mask'] = subject_directory(args) / 'dti' / f'{args.subject}-brainmask.nii.gz'
-            elif args.auto_mask:
-                logging.info('Using the supplied brain mask; automatic masking is not needed.')
-            for name, path in files.items():
-                setattr(args, name, path)
-            run_command(build_preprocessing_command(args), env=dict(os.environ, PYTHON_BIN=sys.executable),
-                        log_path=cache_directory(args) / 'logs/preprocessing.log')
+            logging.info("No matching completed result; running DDSurfer++.")
+        precision = check_runtime(args, source_files, inspection)
+        logging.info("Preflight passed (device=%s, precision=%s); starting subject %s.", args.device, precision, args.subject)
+        atomic_json(logs / "pipeline.json", dict(subject=args.subject, version="ddsurfer++-preview", completed=False))
+
+        working_files = dict(files)
+        correction_notes: List[str] = []
+        timings: dict[str, float] = {}
+
+        if args.raw:
+            t0 = perf_counter()
+            plan = inspection["raw_plan"]
+            done = CC.signs(working_files["dwi"])[0]
+            if done:
+                plan = plan._replace(
+                    notes=plan.notes
+                    + [f"warning: --raw was used, but the data have signs of an earlier correction: {', '.join(done)}"]
+                )
+            folder = RI.prepare_folder(sub_dir, (working_files["dwi"], working_files["bval"], working_files["bvec"], args.opposite_b0))
+            logging.info("Running raw diffusion correction (--motion %s).", plan.motion)
+            corrected = RI.correct(plan, folder)
+            working_files = dict(dwi=corrected.dwi, bval=corrected.bval, bvec=corrected.bvec, mask=corrected.mask)
+            correction_notes = list(corrected.notes)
+            timings["raw_correction_s"] = round(perf_counter() - t0, 2)
         else:
-            logging.info("Skipping preprocessing as requested.")
-        run_command(build_native_dti_export_command(args), log_path=cache_directory(args) / 'logs/dti.log')
-        run_command(build_prediction_command(PROJECT_ROOT / 'DDSurfer_predict.py', args, 'both'),
-                    log_path=cache_directory(args) / 'logs/prediction.log')
-        run_command(build_native_conversion_command(args), log_path=cache_directory(args) / 'logs/native.log')
+            if "mask" not in working_files:
+                t0 = perf_counter()
+                logging.info("Generating a missing brain mask with FreeSurfer SynthStrip.")
+                run_command(build_mask_command(args, working_files), log_path=cache_directory(args) / "logs/mask.log")
+                working_files["mask"] = sub_dir / "dti" / f"{args.subject}-brainmask.nii.gz"
+                timings["auto_mask_s"] = round(perf_counter() - t0, 2)
+            elif args.auto_mask:
+                logging.info("Using the supplied brain mask; automatic masking is not needed.")
+
+        source_fp = inspection.get("source_inputs") or {name: fingerprint(path) for name, path in source_files.items()}
+        active_fp = {
+            name: (source_fp[name] if name in source_fp and Path(source_fp[name]["path"]) == path.resolve() else fingerprint(path))
+            for name, path in working_files.items()
+        }
+        atomic_json(
+            logs / "raw_inputs.json",
+            {
+                "subject": args.subject,
+                "raw_mode": bool(args.raw),
+                "source_inputs": source_fp,
+                "active_inputs": active_fp,
+            },
+        )
+
+        surfaces, check_notes = run_dti_and_inference(args, working_files, inspection, precision, timings)
+        if not args.raw:
+            correction_notes = check_notes
+
         if args.freesurfer:
-            run_command(build_freesurfer_command(args), log_path=cache_directory(args) / 'logs/postprocessing.log')
-        if inspection['signature'] is not None and inspect_run(args, source_files)['signature'] != inspection['signature']:
-            raise RuntimeError('Inputs, model assets or settings changed during the run; results are not reusable')
-        finalize_outputs(args, inspection['signature'])
+            t0 = perf_counter()
+            run_command(build_freesurfer_command(args), log_path=cache_directory(args) / "logs/postprocessing.log")
+            table_notes = CC.lines_for_tables(correction_notes)
+            if table_notes:
+                CC.mark_tables(sub_dir, table_notes)
+            timings["postprocessing_s"] = round(perf_counter() - t0, 2)
+
+        if inspection["signature"] is not None and inspect_run(args, source_files)["signature"] != inspection["signature"]:
+            raise RuntimeError("Inputs, model assets or settings changed during the run; results are not reusable")
+
+        finalize_outputs(args, surfaces, correction_notes, timings, inspection["signature"])
         if not args.keep_cache:
             clean_cache(args)
-        logging.info('Completed native outputs: %s', subject_directory(args))
+        logging.info("Completed DDSurfer++ native outputs: %s", sub_dir)
     except BaseException:
-        logging.exception('Pipeline failed; intermediate cache retained for diagnosis.')
+        logging.exception("Pipeline failed; intermediate cache retained for diagnosis.")
         raise
     finally:
         logging.getLogger().removeHandler(file_log)

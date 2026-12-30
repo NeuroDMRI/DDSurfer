@@ -1,102 +1,48 @@
 {
+  "version": "ddsurfer++-preview",
   "architecture": {
-    "C_in": 5,
-    "C_hid": [
-      32,
-      64,
-      128,
-      256,
-      512
+    "backbone_name": "B1_nnfoundation_cnn",
+    "in_channels": 6,
+    "channels": [
+      "FA",
+      "s_mid",
+      "L2",
+      "L3",
+      "L1",
+      "MD"
     ],
-    "inshape": [
+    "crop_shape": [
       112,
       224,
       176
     ],
-    "depths": [
-      1,
-      1,
-      2,
-      6,
-      4
-    ],
-    "kernels": [
-      3,
-      3,
-      7,
-      7,
-      7
-    ],
-    "step_size": 0.02,
-    "M": 2,
-    "R": 3,
-    "refinement": {
-      "norm_type": "group",
-      "use_se": false,
-      "residual_gates": true,
-      "geometry_aware_lka": true,
-      "conditioned_attention": true,
-      "rk4_stage_time": true,
-      "encoder_fusion": true,
-      "cross_gate_policy": "conservative"
-    }
+    "template_name": "anat_ddsurfer_164k",
+    "decoder_mode": "three_stage_joint",
+    "physical_mm": true,
+    "surf_hidden_dim": 160,
+    "cond_dim": 64,
+    "n_sample_scales": 4,
+    "n_white_stages": 4,
+    "n_pial_stages": 2,
+    "n_joint_stages": 2,
+    "n_graph_blocks": 2,
+    "num_seg_classes": 8,
+    "use_hemi_head": true
   },
-  "geometry": {
-    "affine": [
-      [
-        1.0,
-        0.0,
-        0.0,
-        -88.29999542236328
-      ],
-      [
-        0.0,
-        1.0,
-        0.0,
-        -129.0
-      ],
-      [
-        0.0,
-        0.0,
-        1.0,
-        -69.0
-      ],
-      [
-        0.0,
-        0.0,
-        0.0,
-        1.0
-      ]
-    ],
-    "full_shape": [
-      176,
-      224,
-      176
-    ]
+  "default_checkpoint": "ddsurfer_plus.pt",
+  "checkpoint_release": {
+    "tag": "v2.0-preview",
+    "file": "ddsurfer_plus.pt",
+    "url": "https://github.com/NeuroDMRI/DDSurfer/releases/download/v2.0-preview/ddsurfer_plus.pt",
+    "sha256": "d70df662cc04c4ade52e1e9e5ac5566b12ea9058eab1a9ec9a1624866ab964bb",
+    "size_bytes": 423560090,
+    "format": "inference_fp32"
   },
-  "precision": "fp32",
-  "postprocess_iters": {
-    "white": 10,
-    "pial": 0
-  },
-  "checkpoint_files": {
-    "left": {
-      "white": "ddsurfer_lh_wm.pt",
-      "pial": "ddsurfer_lh_pial.pt"
-    },
-    "right": {
-      "white": "ddsurfer_rh_wm.pt",
-      "pial": "ddsurfer_rh_pial.pt"
-    }
-  },
+  "precision": "bf16",
   "templates": {
-    "left": {
-      "file": "ddsurfer_lh_template.obj",
-      "sha256": "4da63ee7b02bd3b45a1164c6c030fdd0e18903c821b47cdd7fc9d492b0a9ed1c"
-    },
-    "right": {
-      "file": "ddsurfer_rh_template.obj",
-      "sha256": "74186754cdac0510a595bab82818329703c9906384f1e6a8d1c8cad4eddaf1fe"
-    }
+    "anat_ddsurfer_164k.npz": "f7a9b20948f0269001a29c8f788bf084a99cc13aff464a28fb68f6705fd5050b",
+    "lh_template_crop.npz": "4d902677ea5fb23018fdc39259c0d2279f0078850237823f4a71d97b3bb2a110",
+    "rh_template_crop.npz": "f5826403853e8f76e16d96f954268379a7e18626cbeabe507b130027c3c96902",
+    "template_40w_md.nii.gz": "168dfe48524a5f24efba0b021ca4830773aab923ec97181a65d788ee0950e2c8"
   }
 }

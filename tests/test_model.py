@@ -1,102 +1,174 @@
-"""Checks for model components and shared processing helpers."""
-import ast
+"""Unit tests for DDSurfer++ model forward pass, coordinate transforms, DTI fitting, and CLI contracts."""
+from __future__ import annotations
+
 from pathlib import Path
+import tempfile
 import unittest
 
+import nibabel as nib
 import numpy as np
 import torch
 
-from model import cmunext
-from model.attention import DeformableConv2D, LKAAttention3D, LargeKernelAttention3D
-from model.cmunext import (CMUNeXtBlock3D, CMUNeXtSEBlock3D, ConvBlock3D,
-                           FusionBlock3D, SEFusionBlock3D, UpsampleBlock3D)
-from model.ddsurfer import CrossStreamFusion, TANet, TemporalAttentionNet, VelocityFieldNet
-from model.volume import SeparableConv3D, SeparableUpConv3D, VolumeAttention3D
-from preprocessing.conversion import encode_nrrd_gradient, write_nhdr, write_nifti
-from preprocessing.conversion.bval_bvec_io import transpose
-from preprocessing.resample import _parse_direction
-
-ROOT = Path(__file__).resolve().parents[1]
+from inference.predict import DDSurferPredictor, OmniCortiUConfig, download_default_checkpoint, load_manifest, resolve_precision
+from model.coords import compute_crop_grid_to_mm, crop_ijk_to_grid, grid_to_crop_ijk, predicted_mm_to_scanner_ras
+from model.graph_ops import build_normalized_adjacency, make_icosphere_template
+from model.omni_net import DDSurferOmniCortiUNet
+from preprocessing import diffusion_input as DI
+import run_ddsurfer_pipeline as pipeline
+from utils.surface_io import load_mesh
 
 
-class ModelTests(unittest.TestCase):
-    def test_model_class_names_use_consistent_case(self):
-        for path in (ROOT / 'model').glob('*.py'):
-            for node in ast.walk(ast.parse(path.read_text())):
-                if isinstance(node, ast.ClassDef):
-                    with self.subTest(file=path.name, name=node.name):
-                        self.assertRegex(node.name, r'^[A-Z][A-Za-z0-9]*$')
+class DDSurferPlusModelTests(unittest.TestCase):
+    def test_coordinate_round_trip_both_hemispheres(self):
+        crop_shape = (32, 48, 40)
+        affine = np.array(
+            [
+                [1.2, 0.05, -0.02, -45.0],
+                [-0.03, 1.1, 0.04, -60.0],
+                [0.01, -0.02, 1.3, -30.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            dtype=np.float64,
+        )
+        rng = np.random.default_rng(7)
+        ijk = rng.uniform([2, 2, 2], [29, 45, 37], size=(64, 3))
+        ras_expected = ijk @ affine[:3, :3].T + affine[:3, 3]
+        for mirrored in (False, True):
+            g = crop_ijk_to_grid(ijk, crop_shape=crop_shape, mirrored_x=mirrored)
+            ijk_back = grid_to_crop_ijk(g, crop_shape=crop_shape, mirrored_x=mirrored)
+            np.testing.assert_allclose(ijk_back, ijk, atol=1e-4)
+            j_mat, _, _ = compute_crop_grid_to_mm(affine, crop_shape=crop_shape, mirrored_x=mirrored)
+            v_mm = g @ j_mat.T
+            ras_back = predicted_mm_to_scanner_ras(v_mm, j_mat, affine, crop_shape=crop_shape, mirrored_x=mirrored)
+            np.testing.assert_allclose(ras_back, ras_expected, atol=1e-3)
 
-    def test_cmunext_exports_are_resolvable(self):
-        self.assertEqual(len(cmunext.__all__), len(set(cmunext.__all__)))
-        for name in cmunext.__all__:
-            self.assertTrue(issubclass(getattr(cmunext, name), torch.nn.Module))
+    def test_unified_model_and_predictor_export(self):
+        torch.manual_seed(0)
+        model = DDSurferOmniCortiUNet(
+            backbone_name="B0_resenc_l_scratch",
+            in_channels=6,
+            surf_hidden_dim=32,
+            cond_dim=16,
+            n_white_stages=1,
+            n_pial_stages=1,
+            n_joint_stages=1,
+            n_graph_blocks=1,
+            decoder_mode="three_stage_joint",
+        )
+        tpl_v_np, tpl_f_np = make_icosphere_template(subdivisions=1, radius=0.4)
+        tpl_v = torch.from_numpy(tpl_v_np)
+        tpl_f = torch.from_numpy(tpl_f_np)
+        adj = build_normalized_adjacency(tpl_v.shape[0], tpl_f, device=torch.device("cpu"))
+        predictor = DDSurferPredictor(model, tpl_v, tpl_f, adj, device="cpu", config=OmniCortiUConfig())
 
-    def test_surface_network_has_descriptive_components(self):
-        for refinement in (None, {}):
-            with self.subTest(refinement=refinement):
-                network = TANet(C_hid=(8,16,24,32,48), inshape=(16,32,16),
-                                depths=(1,1,1,1,1), kernels=(3,3,3,3,3),
-                                step_size=0.5, refinement=refinement).eval()
-                self.assertIsInstance(network.vf_net, VelocityFieldNet)
-                self.assertIsInstance(network.att_net, TemporalAttentionNet)
-                self.assertIsInstance(network.vf_net.fusion5, CrossStreamFusion)
-                vertices = torch.tensor([[[4.,8.,4.], [8.,16.,8.], [12.,24.,12.]]])
-                with torch.no_grad():
-                    result, extras = network(vertices, torch.randn(1,5,16,32,16),
-                                             return_extras=True)
-                self.assertEqual(result.shape, vertices.shape)
-                self.assertTrue(torch.isfinite(result).all())
-                self.assertEqual(extras['svfs_all'].shape, (6,3,16,32,16))
+        crop_shape = (32, 64, 32)
+        rng = np.random.default_rng(1)
+        crops = {h: rng.normal(0.0, 1.0, size=(6, *crop_shape)).astype(np.float32) for h in ("lh", "rh")}
+        affines = {
+            "lh": np.diag([1.0, 1.0, 1.0, 1.0]),
+            "rh": np.diag([1.0, 1.0, 1.0, 1.0]),
+        }
+        affines["lh"][:3, 3] = [-40.0, -20.0, -15.0]
+        affines["rh"][:3, 3] = [8.0, -20.0, -15.0]
+        proto = np.array([1.25, 1.0, 0.0, 1.0], dtype=np.float32)
 
-    def test_3d_blocks_preserve_expected_shapes(self):
-        cases = ((ConvBlock3D(8,12), 8, (4,4,4), 12, (4,4,4)),
-                 (CMUNeXtBlock3D(8,12), 8, (4,4,4), 12, (4,4,4)),
-                 (CMUNeXtSEBlock3D(8,12), 8, (4,4,4), 12, (4,4,4)),
-                 (UpsampleBlock3D(8,12), 8, (4,4,4), 12, (8,8,8)),
-                 (FusionBlock3D(16,8), 16, (4,4,4), 8, (4,4,4)),
-                 (SEFusionBlock3D(16,8), 16, (4,4,4), 8, (4,4,4)),
-                 (SeparableConv3D(8,12,1), 8, (4,4,4), 12, (4,4,4)),
-                 (SeparableUpConv3D(8,12,2), 8, (4,4,4), 12, (8,8,8)))
-        for block, channels, shape, out_channels, out_shape in cases:
-            with self.subTest(block=type(block).__name__):
-                with torch.no_grad():
-                    result = block.eval()(torch.randn(1, channels, *shape))
-                self.assertEqual(result.shape, (1, out_channels, *out_shape))
-                self.assertTrue(torch.isfinite(result).all())
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = predictor.predict_and_export(
+                crops,
+                affines,
+                proto,
+                Path(tmp) / "ddsurfer",
+                precision="fp32",
+            )
+            self.assertEqual(sorted(meta.keys()), ["lh.pial", "lh.white", "rh.pial", "rh.white"])
+            for name in ("lh.white", "lh.pial", "rh.white", "rh.pial"):
+                obj = Path(tmp) / "ddsurfer" / f"{name}.obj"
+                self.assertTrue(obj.is_file())
+                self.assertEqual(obj.read_text().splitlines()[0], "# DDSurfer surface. SPACE=RAS")
+                mesh = load_mesh(obj)
+                self.assertEqual(len(mesh.vertices), len(tpl_v_np))
+                self.assertTrue(np.isfinite(mesh.vertices).all())
+                self.assertGreater(meta[name]["mean_thickness_mm"], 0.3)
 
-    def test_attention_blocks_preserve_3d_shape(self):
-        features = torch.randn(1,16,4,6,4)
-        for block in (LKAAttention3D(16), LargeKernelAttention3D(16),
-                      VolumeAttention3D(16, reduction_ratio=4)):
-            with self.subTest(block=type(block).__name__):
-                with torch.no_grad():
-                    result = block.eval()(features)
-                self.assertEqual(result.shape, features.shape)
-                self.assertTrue(torch.isfinite(result).all())
+    def test_wlls_tensor_fit_recovers_analytical_eigenvalues(self):
+        n_dir = 18
+        bvals = np.array([0.0, 0.0] + [1000.0] * n_dir, dtype=np.float64)
+        idx = np.arange(n_dir) + 0.5
+        z = 1.0 - 2.0 * idx / n_dir
+        phi = np.pi * (1.0 + 5.0**0.5) * idx
+        r = np.sqrt(np.maximum(1.0 - z * z, 0.0))
+        dirs = np.stack([r * np.cos(phi), r * np.sin(phi), z], axis=0)
+        bvecs = np.concatenate([np.zeros((3, 2)), dirs], axis=1)
 
-    def test_deformable_2d_block_matches_its_actual_dimensions(self):
-        block = DeformableConv2D(4, groups=2).eval()
-        features = torch.randn(1,4,8,8)
-        self.assertIsInstance(block.offset_net, torch.nn.Conv2d)
-        with torch.no_grad():
-            result = block(features)
-        self.assertEqual(result.shape, features.shape)
+        eig_true = np.array([1.6, 0.6, 0.4])  # um^2/ms
+        D = np.diag(eig_true)
+        shape = (12, 12, 12)
+        mask = np.ones(shape, dtype=bool)
+        s0 = 1000.0
+        sig = np.array([s0 * np.exp(-(b / 1000.0) * (g @ D @ g)) for b, g in zip(bvals, bvecs.T)], dtype=np.float32)
+        dwi = np.broadcast_to(sig[None, None, None, :], (*shape, len(bvals))).copy()
+        affine = np.diag([-2.0, 2.0, 2.0, 1.0])
 
-    def test_conversion_helpers_have_clear_exports(self):
-        self.assertTrue(callable(write_nhdr))
-        self.assertTrue(callable(write_nifti))
-        self.assertEqual(transpose([[1,2,3],[4,5,6]]), [[1,4],[2,5],[3,6]])
-        self.assertEqual(transpose(transpose([[1,2,3],[4,5,6]])), [[1,2,3],[4,5,6]])
-        encoded = encode_nrrd_gradient(250., [1.,0.,0.], 1000.)
-        np.testing.assert_array_equal(np.fromstring(encoded, sep=' '), [.5,0.,0.])
+        maps = DI.fit_tensor(dwi, bvals, bvecs, affine, mask)
+        np.testing.assert_allclose(maps["l1"][mask], eig_true[0], atol=1e-4)
+        np.testing.assert_allclose(maps["l2"][mask], eig_true[1], atol=1e-4)
+        np.testing.assert_allclose(maps["l3"][mask], eig_true[2], atol=1e-4)
+        np.testing.assert_allclose(maps["md"][mask], eig_true.mean(), atol=1e-4)
+        np.testing.assert_allclose(maps["trace"][mask], eig_true.sum(), atol=1e-4)
 
-    def test_direction_parser_preserves_values(self):
-        direction = (1,0,0,0,1,0,0,0,1)
-        self.assertEqual(_parse_direction(direction), tuple(float(value) for value in direction))
+        scan = DI.Scan(dwi, bvals, bvecs, affine, mask, DI.protocol_vector(bvals, (2.0, 2.0, 2.0)))
+        maps["s_mid"] = dwi[..., 2:].mean(axis=3)
+        maps["b0"] = dwi[..., :2].mean(axis=3)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            DI.export_native_dti("sub01", scan, maps, root / "dti", root / "logs/dti.json")
+            self.assertTrue((root / "dti/sub01-b0.nii.gz").is_file())
+            self.assertTrue((root / "dti/sub01-FA.nii.gz").is_file())
+            self.assertTrue((root / "dti/sub01-MD.nii.gz").is_file())
+            self.assertTrue((root / "logs/dti.json").is_file())
+            self.assertEqual(nib.load(str(root / "dti/sub01-MD.nii.gz")).shape, shape)
+
+    def test_precision_and_cli_validation(self):
+        self.assertEqual(resolve_precision("auto", torch.device("cpu"), "bf16"), "fp32")
+        self.assertEqual(resolve_precision("fp32", torch.device("cpu"), "bf16"), "fp32")
         with self.assertRaises(ValueError):
-            _parse_direction(direction[:-1])
+            resolve_precision("bf16", torch.device("cpu"), "bf16")
+
+        manifest = load_manifest()
+        self.assertEqual(manifest["version"], "ddsurfer++-preview")
+        self.assertEqual(sorted(manifest["templates"].keys()), sorted(DI.TEMPLATE_FILES))
+        self.assertIn("checkpoint_release", manifest)
+        self.assertIn("ddsurfer_plus.pt", manifest["checkpoint_release"]["url"])
+
+        with self.assertRaisesRegex(ValueError, "--raw requires --opposite-b0"):
+            pipeline._validate_cli_combinations(pipeline.parse_args(["--subject", "s1", "--raw"]))
+        with self.assertRaisesRegex(ValueError, "Do not combine --raw with --mask"):
+            pipeline._validate_cli_combinations(
+                pipeline.parse_args(["--subject", "s1", "--raw", "--opposite-b0", "o.nii.gz", "--mask", "m.nii.gz"])
+            )
+        with self.assertRaisesRegex(ValueError, "require --raw"):
+            pipeline._validate_cli_combinations(pipeline.parse_args(["--subject", "s1", "--motion", "b0"]))
+
+    def test_checkpoint_auto_download_verifies_sha256(self):
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "remote.pt"
+            payload = b"ddsurfer-plus-preview-checkpoint-bytes"
+            src.write_bytes(payload)
+            sha = hashlib.sha256(payload).hexdigest()
+
+            dst = root / "weights/ddsurfer_plus.pt"
+            download_default_checkpoint(dst, {"url": src.as_uri(), "sha256": sha, "size_bytes": len(payload)})
+            self.assertEqual(dst.read_bytes(), payload)
+
+            bad_dst = root / "weights/bad.pt"
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                download_default_checkpoint(bad_dst, {"url": src.as_uri(), "sha256": "0" * 64, "size_bytes": len(payload)})
+            self.assertFalse(bad_dst.exists())
+            self.assertFalse(list((root / "weights").glob("*.tmp")))
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     unittest.main()

@@ -2,6 +2,11 @@
 __pycache__/
 **/__pycache__/
 *.py[cod]
+.pytest_cache/
+
+# Model checkpoints (>100 MB, provided locally or via Releases)
+weights/*.pt
+weights/*.pth
 
 # Data and outputs
 inputs/
@@ -13,8 +18,6 @@ pred_results_DDSurfer/
 logs/
 tmp/
 
-# Local training helper
+# Local helpers
 Data-Preprocessing-training.sh
-
-# Local verification settings
 local_test.sh
